@@ -1,0 +1,41 @@
+name: itafos-carregamentos
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-itafos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no ambiente}
+      POSTGRES_DB: ${POSTGRES_DB:-itafos_portal}
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["itafos_pg:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-itafos} -d ${POSTGRES_DB:-itafos_portal}"]
+      interval: 5s
+      retries: 20
+  api:
+    build: .
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-itafos}:${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-itafos_portal}
+      NODE_ENV: production
+    ports: ["127.0.0.1:${PORT:-3000}:3000"]
+    depends_on:
+      db: { condition: service_healthy }
+    # Migrations e seeds sao realizadas como passo de deploy, nao em paralelo por replicas.
+  db-test:
+    image: postgres:17-alpine
+    profiles: [test]
+    environment:
+      POSTGRES_USER: itafos_test
+      POSTGRES_PASSWORD: ${POSTGRES_TEST_PASSWORD:?Defina POSTGRES_TEST_PASSWORD no ambiente}
+      POSTGRES_DB: itafos_portal_test
+    ports: ["127.0.0.1:5433:5432"]
+    tmpfs: ["/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U itafos_test -d itafos_portal_test"]
+      interval: 5s
+      retries: 20
+volumes:
+  itafos_pg:
