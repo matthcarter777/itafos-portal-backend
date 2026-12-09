@@ -22,32 +22,50 @@ export class DatasulClient {
     }
     const base = new URL(baseUrl);
     if (!['https:', 'http:'].includes(base.protocol)) throw new AppError(503, 'DATASUL_CONFIG_ERROR', 'URL Datasul invalida');
-    const url = new URL('/api/esp/v1/pedidoVenda/pedidoVenda', base);
+    const url = new URL('/api/esp/v1/pedidoCliente/pedidoVenda', base);
     url.searchParams.set('cnpj_cli', validated.cnpj);
     url.searchParams.set('nr-pedido', String(validated.orderNumber));
     const credentials = Buffer.from(`${username}:${password}`, 'utf8').toString('base64');
+    const signal = AbortSignal.timeout(this.options.timeoutMs ?? 8000);
     let response: Response;
     try {
       response = await this.fetchImpl(url, {
         method: 'GET', redirect: 'error',
         headers: { Accept: 'application/json', Authorization: `Basic ${credentials}` },
-        signal: AbortSignal.timeout(this.options.timeoutMs ?? 8000),
+        signal,
       });
-    } catch { throw new AppError(502, 'DATASUL_UNAVAILABLE', 'Nao foi possivel consultar o Datasul'); }
-    if (!response.ok) throw new AppError(502, 'DATASUL_HTTP_ERROR', 'Resposta HTTP inesperada do Datasul');
+    } catch {
+      if (signal.aborted) throw new AppError(502, 'DATASUL_TIMEOUT', 'Tempo de consulta Datasul esgotado');
+      throw new AppError(502, 'DATASUL_UNAVAILABLE', 'Nao foi possivel consultar o Datasul');
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      if (response.status === 404) throw orderNotFound();
+      if (response.status === 401) throw new AppError(502, 'DATASUL_AUTH_FAILED', 'Autenticacao Datasul recusada');
+      if (response.status === 403) throw new AppError(502, 'DATASUL_ACCESS_DENIED', 'Acesso Datasul recusado');
+      throw new AppError(502, 'DATASUL_HTTP_ERROR', 'Resposta HTTP inesperada do Datasul', { upstreamStatus: response.status });
+    }
     let json: unknown;
     try { json = await response.json(); }
-    catch { throw new AppError(502, 'DATASUL_BAD_JSON', 'Resposta invalida do Datasul'); }
+    catch {
+      if (signal.aborted) throw new AppError(502, 'DATASUL_TIMEOUT', 'Tempo de consulta Datasul esgotado');
+      throw new AppError(502, 'DATASUL_BAD_JSON', 'Resposta invalida do Datasul');
+    }
     const parsed = datasulResponseSchema.safeParse(json);
     if (!parsed.success) throw new AppError(502, 'DATASUL_SCHEMA_MISMATCH', 'Contrato de resposta do Datasul inesperado');
     const [order] = parsed.data.data;
-    if (!order) throw new AppError(404, 'DATASUL_ORDER_NOT_FOUND', 'Pedido nao encontrado');
+    if (!order) throw orderNotFound();
     if (Number(order['nr-pedido']) !== validated.orderNumber) {
       throw new AppError(502, 'DATASUL_ORDER_MISMATCH', 'Pedido retornado difere do consultado');
     }
     return normalizeDatasulOrder(order);
   }
 }
+
+function orderNotFound() {
+  return new AppError(404, 'DATASUL_ORDER_NOT_FOUND', 'Pedido nao encontrado');
+}
+
 export function makeDatasulClient() {
   const cfg = getConfig();
   return new DatasulClient({

@@ -104,11 +104,24 @@ A fonte oficial e o Datasul. Configure `DATASUL_BASE_URL` no `.env` e preencha `
 
 As variaveis de ambiente `DATASUL_USERNAME` e `DATASUL_PASSWORD` tem precedencia sobre o arquivo. No Docker Compose, injete essas variaveis pelo `.env` carregado pelo servico `api`. O `datasul.ini` fica fora do Git e da imagem Docker.
 
-`GET /api/esp/v1/pedidoVenda/pedidoVenda?cnpj_cli={CNPJ}&nr-pedido={NUMERO}`.
+`GET /api/esp/v1/pedidoCliente/pedidoVenda?cnpj_cli={CNPJ}&nr-pedido={NUMERO}`.
 
-O cliente `DatasulClient.getOrder(cnpj, orderNumber)` reconhece pedido inexistente por `data: []` e valida o contrato de retorno quando `data` contem exatamente um registro. O fluxo PARCIAL exige o campo `cnpj` previsto pelo schema existente e compara o CNPJ do proprietario com o consultado. Se o Datasul omitir esse campo, como no exemplo da API-016, a solicitacao e recusada ate que haja evidencia de titularidade prevista no contrato. CNPJ e numero do pedido sao dados de consulta.
+O cliente `DatasulClient.getOrder(cnpj, orderNumber)` aceita um registro em `data` e trata HTTP 404 ou `data: []` como pedido inexistente. Um numero de pedido diferente do consultado invalida a resposta. HTTP 401, 403, 5xx, timeout e resposta invalida bloqueiam a solicitacao. O frontend recebe apenas o codigo de erro generico.
 
-**Regra critica:** `valor-limite-credito` ainda pode representar soma de creditos nao vencidos do cliente e da matriz sem abater uso/compromissos. O campo normalizado `creditValueIsNetAvailable` retorna `false`. Nao usar esse valor para autorizar carregamentos antes da alteracao da API e da validacao de regra de negocio.
+O endpoint Datasul passara a incluir `cnpj` em `data[0]), com o CNPJ do proprietario do pedido. O backend aceita o CNPJ como texto, com ou sem mascara, e compara o valor com o CNPJ consultado na criacao e na finalizacao do rascunho. Enquanto o campo estiver ausente no retorno ou houver divergencia, o fluxo recusa o pedido com `ORDER_UNAVAILABLE`.
+
+### Consulta de homologacao
+
+Execute o comando abaixo em `NODE_ENV=development` com a URL HTTPS configurada e substitua os argumentos por dados autorizados. O segundo CNPJ e opcional e deve ser de um cliente que nao seja titular do pedido.
+
+```text
+npm run build
+npm run datasul:check -- CNPJ_TITULAR NUMERO_PEDIDO CNPJ_NAO_TITULAR
+```
+
+O comando usa o cliente real e faz somente consultas GET ao ERP. Ele exibe o resultado da validacao e o status HTTP de falhas inesperadas. Quando o segundo CNPJ e informado, espera que o Datasul devolva 404 ou uma lista vazia para aquela combinacao. O teste negativo confirma apenas o par consultado.
+
+O valor estimado multiplica o volume pelo `preco-unitario` retornado. A composicao do frete ainda precisa ser confirmada. Os campos `valor-frete` e `valor-total-frete` ficam no snapshot quando retornados pelo Datasul. O `valor-limite-credito` fica no snapshot para auditoria e a validacao de credito permanece pendente.
 
 ## 4. Banco e historico
 

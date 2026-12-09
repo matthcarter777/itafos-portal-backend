@@ -27,6 +27,7 @@
     "bootstrap:admin": "tsx scripts/bootstrap-admin.ts",
     "bootstrap:admin:prod": "node dist/scripts/bootstrap-admin.js",
     "docs:check": "tsx scripts/check-openapi.ts",
+    "datasul:check": "node dist/scripts/check-datasul.js",
     "static:verify": "node scripts/static-verify.cjs"
   },
   "dependencies": {

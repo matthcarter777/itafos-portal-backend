@@ -16,8 +16,8 @@ const draftInput = {
   requestedQuantity: '12.5000', orders: [{ cnpj: customerCnpj, orderNumber: 6666 }],
 };
 const datasulOrder = {
-  cnpj: '11.222.333/0001-81', 'nome-matriz': ' ALUNORTE ', 'nr-pedido': 6666, 'cod-emitente': 4962,
-  'cod-item-ped': '2100001', 'vl-disponivel': '22.00', 'valor-unitario': '2986.13',
+  cnpj: '11.222.333/0001-81', 'nome-matriz': ' ALUNORTE ', 'nome-abrev': 'ALUNORTE', 'nr-pedido': 6666, 'cod-emitente': 4962,
+  'cod-item-ped': '2100001', 'vl-disponivel': '22.00', 'preco-unitario': '2986.13',
   'valor-limite-credito': '6100000.0', 'data-validade-credito': '2027-01-01',
   efetivado: 'Completo', 'sit-pedido': 'Atendido Parcial', 'status-mla-500': 'Aprovado',
   'status-mla-21': 'Aprovado Automaticamente', 'campo-adicional': 'valor original',
@@ -69,7 +69,7 @@ describe.skipIf(!isolated)('Fluxo publico PARCIAL com PostgreSQL', () => {
       draftToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), expiresAt: expect.any(String), status: 'DRAFT',
     });
     const [[url, options]] = fetchOrder.mock.calls;
-    expect(String(url)).toBe('https://datasul.example/api/esp/v1/pedidoVenda/pedidoVenda?cnpj_cli=11222333000181&nr-pedido=6666');
+    expect(String(url)).toBe('https://datasul.example/api/esp/v1/pedidoCliente/pedidoVenda?cnpj_cli=11222333000181&nr-pedido=6666');
     expect(options?.headers).toMatchObject({ Authorization: 'Basic c2Vydmljby10ZXN0ZTpzZW5oYTp0ZXN0ZQ==' });
     const [draft] = await ds.query('SELECT status, public_protocol, draft_token_hash FROM loading_requests');
     expect(draft).toEqual({
@@ -100,6 +100,50 @@ describe.skipIf(!isolated)('Fluxo publico PARCIAL com PostgreSQL', () => {
   it('recusa resposta com mais de um item', async () => {
     fetchOrder.mockResolvedValueOnce(datasulResponse([datasulOrder, datasulOrder]));
     await createDraft().expect(502);
+  });
+
+  it('cria rascunho com preco-unitario e grava o valor sem acrescentar frete', async () => {
+    const cnpj = '16404287022205';
+    const orderNumber = 6649;
+    fetchOrder.mockResolvedValueOnce(datasulResponse([{
+      ...datasulOrder, cnpj, 'nr-pedido': orderNumber, 'nome-abrev': 'SUZANO', 'sit-pedido': 'Aberto',
+      'preco-unitario': 3000, 'valor-frete': 1000, 'vl-disponivel': 247.88,
+    }]));
+    await createDraft({ ...draftInput, orders: [{ cnpj, orderNumber }] }).expect(201);
+    expect(await ds.query('SELECT unit_price_snapshot FROM request_orders')).toEqual([{ unit_price_snapshot: '3000.000000' }]);
+    expect(await ds.query('SELECT id FROM virtual_reservations')).toEqual([]);
+  });
+
+  it('recusa a falta de preco-unitario no rascunho e na finalizacao sem criar reserva', async () => {
+    const legacyOrder = { ...datasulOrder, 'preco-unitario': undefined, 'valor-unitario': 2986.13 };
+    fetchOrder.mockResolvedValueOnce(datasulResponse([legacyOrder]));
+    await createDraft().expect(502);
+    expect(await ds.query('SELECT id FROM loading_requests')).toEqual([]);
+
+    const token = await prepareDraft();
+    fetchOrder.mockResolvedValueOnce(datasulResponse([legacyOrder]));
+    await finalize(token).expect(502);
+    expect(await ds.query('SELECT status FROM loading_requests')).toEqual([{ status: 'DRAFT' }]);
+    expect(await ds.query('SELECT id FROM virtual_reservations')).toEqual([]);
+  });
+
+  it('exige o CNPJ do proprietario na revalidacao antes de reservar', async () => {
+    const token = await prepareDraft();
+    fetchOrder.mockResolvedValueOnce(datasulResponse([{ ...datasulOrder, cnpj: undefined }]));
+    await finalize(token).expect(422);
+    fetchOrder.mockResolvedValueOnce(datasulResponse([{ ...datasulOrder, cnpj: '19131243000197' }]));
+    await finalize(token).expect(422);
+    expect(await ds.query('SELECT id FROM virtual_reservations')).toEqual([]);
+  });
+
+  it.each([401, 403, 404, 500])('trata HTTP %i do Datasul na finalizacao sem expor dados ou reservar', async (status) => {
+    const token = await prepareDraft();
+    fetchOrder.mockResolvedValueOnce(new Response('credenciais e detalhes privados', { status }));
+    const response = await finalize(token).expect(status === 404 ? 422 : 502);
+    expect(response.body.error.code).toBe(status === 404 ? 'ORDER_UNAVAILABLE' : 'ORDER_LOOKUP_UNAVAILABLE');
+    expect(response.body.error).not.toHaveProperty('details');
+    expect(await ds.query('SELECT id FROM virtual_reservations')).toEqual([]);
+    expect(await ds.query('SELECT status FROM loading_requests')).toEqual([{ status: 'DRAFT' }]);
   });
 
   it('recusa volume acima da disponibilidade', async () => {
@@ -190,7 +234,8 @@ describe.skipIf(!isolated)('Fluxo publico PARCIAL com PostgreSQL', () => {
 
   it('finaliza com protocolo e persiste transporte, reserva, historico e snapshots financeiros exatos', async () => {
     const token = await prepareDraft();
-    fetchOrder.mockResolvedValueOnce(datasulResponse([{ ...datasulOrder, 'valor-unitario': '2986.321001' }]));
+    const finalOrder = { ...datasulOrder, 'preco-unitario': '2986.321001', 'valor-frete': 1000, 'valor-total-frete': 12500 };
+    fetchOrder.mockResolvedValueOnce(datasulResponse([finalOrder]));
     const { body } = await finalize(token).expect(200);
     expect(body).toEqual({ protocol: expect.stringMatching(/^ITF-[a-f\d-]{36}$/), status: 'PENDING_APPROVAL' });
     expect(await ds.query('SELECT public_protocol, estimated_amount, status, matrix_name FROM loading_requests')).toEqual([{
@@ -205,7 +250,7 @@ describe.skipIf(!isolated)('Fluxo publico PARCIAL com PostgreSQL', () => {
     expect(await ds.query('SELECT validation_code, result, evidence FROM request_validations')).toEqual(expect.arrayContaining([
       { validation_code: 'DATASUL_DRAFT', result: 'PASS', evidence: expect.objectContaining({ datasul: datasulOrder }) },
       { validation_code: 'DATASUL_SUBMISSION', result: 'PASS', evidence: {
-        datasul: { ...datasulOrder, 'valor-unitario': '2986.321001' },
+        datasul: finalOrder,
         reportedCreditValue: '6100000.0', creditValidity: '2027-01-01', creditValueIsNetAvailable: false,
       } },
       { validation_code: 'CREDIT_REVIEW', result: 'PENDING', evidence: {} },

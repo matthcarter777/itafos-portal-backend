@@ -129,11 +129,11 @@ const draftExample = { draftToken: '8OsoUgoxCTKsgK-W9EZPwUPeGGEKewUPouZgwYh5ImA'
 const publicRequestTag = ['Solicitacoes publicas'];
 const validationExample = { VALIDATION_ERROR: 'Entrada invalida' };
 const orderUnavailable = {
-  description: 'Entrada invalida ou pedido indisponivel para os dados informados',
+  description: 'Entrada invalida, pedido inexistente ou inelegivel, ou volume indisponivel apos reservas do Portal',
   examples: { ...validationExample, ORDER_UNAVAILABLE: 'Nao foi possivel aceitar o pedido com os dados informados' },
 };
 const lookupUnavailable = {
-  description: 'Falha, timeout ou resposta inesperada do Datasul',
+  description: 'Falha de acesso, timeout ou resposta inesperada do Datasul. O erro nao inclui a resposta original.',
   examples: { ORDER_LOOKUP_UNAVAILABLE: 'Consulta de pedido temporariamente indisponivel' },
 };
 const draftUnavailable = {

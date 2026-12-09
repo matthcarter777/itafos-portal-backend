@@ -1,5 +1,19 @@
 # Relatorio de verificacao do backend
 
+## API-016.3 — Preco unitario Datasul
+
+Em **09/12/2026**, o GET real do pedido 6649 retornou um registro valido com `preco-unitario` e CNPJ correspondente. A rota publica de rascunho respondeu HTTP 201 usando o retorno real e persistiu `3000.000000` como preco unitario, sem criar reserva. A verificacao usou uma transacao no PostgreSQL local de teste, revertida ao final.
+
+Build, TypeScript, lint e OpenAPI passaram. A suite executou **73 testes**, incluindo 32 de solicitacoes com PostgreSQL. Os testes verificam a aceitacao do retorno sem `valor-unitario`, a rejeicao do retorno sem `preco-unitario` sem criar reserva e o calculo do valor estimado como volume vezes preco unitario. A verificacao OpenAPI usou o script compilado porque o `tsx` falhou neste Windows.
+
+## API-016.1 — Integracao real com o TOTVS Datasul
+
+Em **04/12/2026**, o teste de homologacao usou o cliente do backend com Basic Auth e enviou um GET ao caminho confirmado `/api/esp/v1/pedidoCliente/pedidoVenda`. O Datasul retornou uma resposta valida para o par de homologacao. O teste registrou `DATASUL_OK_SEM_CNPJ_NO_RETORNO`. A consulta anterior ao caminho `/pedidoVenda/pedidoVenda` retornou HTTP 500.
+
+O retorno real ainda omite o CNPJ. A inclusao de `data[0].cnpj` foi confirmada como uma alteracao futura no Datasul. O backend ja valida esse campo na criacao e na finalizacao do rascunho. A homologacao ponta a ponta com o ERP aguarda sua publicacao.
+
+As tres rotas do fluxo PARCIAL usam o cliente existente. Os testes cobrem retorno invalido, erros HTTP 401, 403, 404 e 5xx, timeout, MLA, disponibilidade e ausencia de reserva em caso de falha. Build, TypeScript, lint, verificacao estatica e OpenAPI foram aprovados. A suite executou 70 testes com PostgreSQL isolado. A verificacao OpenAPI usou o script compilado devido a falha do `tsx` neste Windows.
+
 ## API-016 — Solicitacoes de carregamento
 
 Data de verificacao **03/12/2026**.
