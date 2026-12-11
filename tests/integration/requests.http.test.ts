@@ -4,11 +4,10 @@ import type { DataSource } from 'typeorm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app';
 import { resetConfigForTests } from '../../src/config/env';
-import { makeDataSource } from '../../src/database/data-source';
+import { initializeTestDatabase } from '../helpers/test-database';
 import { getAvailableQuantity } from '../../src/modules/reservations/order-availability';
 
 const testUrl = process.env.TEST_DATABASE_URL;
-const isolated = Boolean(testUrl && new URL(testUrl).pathname.endsWith('_test'));
 const base = '/api/v1/public/requests/drafts';
 const customerCnpj = '11222333000181';
 const draftInput = {
@@ -18,13 +17,14 @@ const draftInput = {
 const datasulOrder = {
   cnpj: '11.222.333/0001-81', 'nome-matriz': ' ALUNORTE ', 'nome-abrev': 'ALUNORTE', 'nr-pedido': 6666, 'cod-emitente': 4962,
   'cod-item-ped': '2100001', 'vl-disponivel': '22.00', 'preco-unitario': '2986.13',
+  'tipo-frete': 'FOB',
   'valor-limite-credito': '6100000.0', 'data-validade-credito': '2027-01-01',
   efetivado: 'Completo', 'sit-pedido': 'Atendido Parcial', 'status-mla-500': 'Aprovado',
   'status-mla-21': 'Aprovado Automaticamente', 'campo-adicional': 'valor original',
 };
 const datasulResponse = (data: object[]) => Response.json({ data });
 
-describe.skipIf(!isolated)('Fluxo publico PARCIAL com PostgreSQL', () => {
+describe.skipIf(!testUrl)('Fluxo publico PARCIAL com PostgreSQL', () => {
   let ds: DataSource;
   let app: ReturnType<typeof createApp>;
   const fetchOrder = vi.fn<typeof fetch>();
@@ -41,9 +41,7 @@ describe.skipIf(!isolated)('Fluxo publico PARCIAL com PostgreSQL', () => {
   }
 
   beforeAll(async () => {
-    if (!testUrl || !isolated) throw new Error('Banco exclusivo com sufixo _test necessario');
-    ds = await makeDataSource(testUrl).initialize();
-    await ds.runMigrations();
+    ds = await initializeTestDatabase(testUrl);
   });
   afterAll(async () => { if (ds?.isInitialized) await ds.destroy(); });
   beforeEach(async () => {
@@ -150,6 +148,117 @@ describe.skipIf(!isolated)('Fluxo publico PARCIAL com PostgreSQL', () => {
     await createDraft({ ...draftInput, requestedQuantity: '22.0001' }).expect(422);
   });
 
+  it('mantem rascunho sem protocolo quando falta credito e aceita o valor CIF exato', async () => {
+    const cif = { ...datasulOrder, 'tipo-frete': ' cif ', 'preco-unitario': '10.000001', 'valor-frete': '2.999999',
+      'valor-total-frete': 100, 'valor-limite-credito': '162.4999999999' };
+    fetchOrder.mockImplementation(async () => datasulResponse([cif]));
+    const token = await prepareDraft();
+    const denied = await finalize(token).expect(422);
+    expect(denied.body.error).toMatchObject({ code: 'ORDER_UNAVAILABLE' });
+    expect(denied.body.error).not.toHaveProperty('details');
+    expect(await ds.query('SELECT status, public_protocol FROM loading_requests')).toEqual([{ status: 'DRAFT', public_protocol: null }]);
+    expect(await ds.query('SELECT id FROM virtual_reservations')).toEqual([]);
+    expect(await ds.query("SELECT evidence->>'failedCheck' AS reason FROM request_validations WHERE validation_code = 'CREDIT_REVIEW'"))
+      .toEqual([{ reason: 'INSUFFICIENT_CREDIT' }]);
+
+    fetchOrder.mockResolvedValueOnce(datasulResponse([{ ...cif, 'valor-limite-credito': '162.5000000000' }]));
+    await finalize(token).expect(200);
+    expect(await ds.query('SELECT financial_amount FROM virtual_reservations')).toEqual([{ financial_amount: '162.5000000000' }]);
+  });
+
+  it('permite rascunho e impede finalizacao com modalidade ausente ou saldo invalido', async () => {
+    fetchOrder.mockImplementation(async () => datasulResponse([{ ...datasulOrder, 'tipo-frete': undefined }]));
+    const token = await prepareDraft();
+    await finalize(token).expect(422);
+    fetchOrder.mockResolvedValueOnce(datasulResponse([{ ...datasulOrder, 'valor-limite-credito': -1 }]));
+    await finalize(token).expect(422);
+    expect(await ds.query('SELECT id FROM virtual_reservations')).toEqual([]);
+    expect(await ds.query("SELECT evidence->>'failedCheck' AS reason FROM request_validations WHERE validation_code = 'CREDIT_REVIEW'"))
+      .toEqual(expect.arrayContaining([{ reason: 'INVALID_FREIGHT_TYPE' }, { reason: 'INVALID_CREDIT_AMOUNT' }]));
+  });
+
+  it.each([
+    ['mesmo CNPJ', customerCnpj, 'INSUFFICIENT_CREDIT'],
+    ['outro CNPJ da matriz', '16404287022205', 'SHARED_CREDIT_UNVERIFIED'],
+  ])('serializa compromissos concorrentes de pedidos distintos para %s', async (_label, secondCnpj, failedCheck) => {
+    fetchOrder.mockImplementation(async (resource) => {
+      const url = new URL(String(resource));
+      return datasulResponse([{
+        ...datasulOrder, cnpj: url.searchParams.get('cnpj_cli'), 'nr-pedido': Number(url.searchParams.get('nr-pedido')),
+        'preco-unitario': 10, 'valor-limite-credito': secondCnpj === customerCnpj ? 125 : 1000,
+      }]);
+    });
+    const first = await prepareDraft();
+    const second = await prepareDraft('DEF1234', { ...draftInput, orders: [{ cnpj: secondCnpj, orderNumber: 6667 }] });
+    const outcomes = await Promise.all([finalize(first), finalize(second)]);
+    expect(outcomes.map(({ status }) => status).sort()).toEqual([200, 422]);
+    expect(await ds.query('SELECT financial_amount FROM virtual_reservations')).toEqual([{ financial_amount: '125.0000000000' }]);
+    expect(await ds.query("SELECT evidence->>'failedCheck' AS reason FROM request_validations WHERE validation_code = 'CREDIT_REVIEW' AND result = 'FAIL'"))
+      .toEqual([{ reason: failedCheck }]);
+  });
+
+  it('mantem compromisso finalizado ate haver evidencia financeira e abate apenas a parcela refletida', async () => {
+    let credit = '125';
+    fetchOrder.mockImplementation(async (resource) => {
+      const orderNumber = Number(new URL(String(resource)).searchParams.get('nr-pedido'));
+      return datasulResponse([{ ...datasulOrder, 'nr-pedido': orderNumber, 'preco-unitario': 10, 'valor-limite-credito': credit }]);
+    });
+    await finalize(await prepareDraft()).expect(200);
+    await ds.query("UPDATE loading_requests SET status = 'FINALIZED'");
+    await ds.query("UPDATE virtual_reservations SET status = 'CONSUMED'");
+    const second = await prepareDraft('DEF1234', { ...draftInput, orders: [{ cnpj: customerCnpj, orderNumber: 6667 }] });
+    await finalize(second).expect(422);
+    const [firstOrder] = await ds.query('SELECT id FROM request_orders WHERE order_number = 6666');
+    await ds.query("INSERT INTO reconciliations (id,request_order_id,state) VALUES ($1,$2,'MATCHED')", [randomUUID(), firstOrder.id]);
+    await finalize(second).expect(422);
+    for (const reference of ['ERP-1', 'ERP-1-RETRY']) {
+      await ds.query(`
+        INSERT INTO reconciliations (id, request_order_id, state, erp_credit_reflected_amount, erp_credit_reference)
+        VALUES ($1, $2, 'MATCHED', 100, $3)
+      `, [randomUUID(), firstOrder.id, reference]);
+    }
+    credit = '149.9999999999';
+    await finalize(second).expect(422);
+    credit = '150';
+    await finalize(second).expect(200);
+  });
+
+  it('bloqueia novo consumo quando compromisso anterior tem valor desconhecido', async () => {
+    const initial = await prepareDraft('ABC1D23', { ...draftInput, requestedQuantity: '2.0000' });
+    await finalize(initial).expect(200);
+    await ds.query('UPDATE virtual_reservations SET financial_amount = NULL');
+    const another = await prepareDraft('DEF1234');
+    await finalize(another).expect(422);
+    expect(await ds.query("SELECT evidence->>'failedCheck' AS reason FROM request_validations WHERE validation_code = 'CREDIT_REVIEW' AND result = 'FAIL'"))
+      .toEqual([{ reason: 'FINANCIAL_COMMITMENT_UNKNOWN' }]);
+  });
+
+  it('libera cancelamento sem execucao, mas conserva cancelamento com execucao mesmo apos baixa fisica', async () => {
+    const initial = await prepareDraft('ABC1D23', { ...draftInput, requestedQuantity: '2.0000' });
+    await finalize(initial).expect(200);
+    const [cancelled] = await ds.query("SELECT id FROM loading_requests WHERE status = 'PENDING_APPROVAL'");
+    await ds.query("UPDATE loading_requests SET status = 'CANCELLED' WHERE id = $1", [cancelled.id]);
+    fetchOrder.mockImplementation(async () => datasulResponse([{ ...datasulOrder, 'valor-limite-credito': '37326.625' }]));
+    const another = await prepareDraft('DEF1234');
+    await finalize(another).expect(422);
+    await ds.query("UPDATE virtual_reservations SET status = 'RELEASED', released_at = now()");
+    await ds.query(`
+      INSERT INTO loading_operations (id, request_id, status, started_at)
+      VALUES ($1, $2, 'CANCELLED', now())
+    `, [randomUUID(), cancelled.id]);
+    await finalize(another).expect(422);
+    await ds.query('UPDATE loading_operations SET started_at = NULL WHERE request_id = $1', [cancelled.id]);
+    await finalize(another).expect(200);
+  });
+
+  it('registra avaliacao preliminar liquida e finaliza na configuracao normal', async () => {
+    const token = await prepareDraft();
+    expect(await ds.query('SELECT id FROM virtual_reservations')).toEqual([]);
+    expect(await ds.query("SELECT result, evidence FROM request_validations WHERE validation_code = 'DRAFT_FINANCIAL'"))
+      .toEqual([{ result: 'PASS', evidence: expect.objectContaining({ creditSource: 'DATASUL_NET_AVAILABLE' }) }]);
+    await finalize(token).expect(200);
+  });
+
   it('recusa segundo pedido antes de consultar o Datasul', async () => {
     await createDraft({ ...draftInput, orders: [...draftInput.orders, { cnpj: customerCnpj, orderNumber: 6667 }] })
       .expect(422);
@@ -251,9 +360,9 @@ describe.skipIf(!isolated)('Fluxo publico PARCIAL com PostgreSQL', () => {
       { validation_code: 'DATASUL_DRAFT', result: 'PASS', evidence: expect.objectContaining({ datasul: datasulOrder }) },
       { validation_code: 'DATASUL_SUBMISSION', result: 'PASS', evidence: {
         datasul: finalOrder,
-        reportedCreditValue: '6100000.0', creditValidity: '2027-01-01', creditValueIsNetAvailable: false,
+        reportedCreditValue: '6100000.0', creditValidity: '2027-01-01', creditValueIsNetAvailable: true,
       } },
-      { validation_code: 'CREDIT_REVIEW', result: 'PENDING', evidence: {} },
+      { validation_code: 'CREDIT_REVIEW', result: 'PASS', evidence: expect.objectContaining({ requestedAmount: '37329.0125125000' }) },
     ]));
     await saveTransport(token).expect(409);
   });
@@ -267,15 +376,14 @@ describe.skipIf(!isolated)('Fluxo publico PARCIAL com PostgreSQL', () => {
     expect(await ds.query('SELECT status FROM loading_requests')).toEqual([{ status: 'DRAFT' }]);
   });
 
-  it('bloqueia a finalizacao em producao', async () => {
+  it('valida credito e finaliza em producao com Datasul simulado', async () => {
     const token = await prepareDraft();
     vi.stubEnv('NODE_ENV', 'production');
     resetConfigForTests();
     app = createApp(ds);
-    const response = await finalize(token).expect(503);
-    expect(response.body.error.code).toBe('SUBMISSION_DISABLED');
-    expect(await ds.query('SELECT id FROM virtual_reservations')).toEqual([]);
-    expect(fetchOrder).toHaveBeenCalledTimes(1);
+    await finalize(token).expect(200);
+    expect(await ds.query('SELECT status FROM virtual_reservations')).toEqual([{ status: 'ACTIVE' }]);
+    expect(fetchOrder).toHaveBeenCalledTimes(2);
   });
 
   it('limita tamanho e frequencia antes de consultar o Datasul', async () => {

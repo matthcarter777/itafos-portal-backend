@@ -3,6 +3,11 @@ import { loginSchema, refreshSchema } from './modules/auth/auth.schemas';
 import { createUserSchema, updateUserSchema, assignRolesSchema, resetPasswordSchema } from './modules/users/user.schemas';
 import { createRoleSchema, rolePermissionsSchema } from './modules/roles/role.schemas';
 import { configureApproverSchema } from './modules/approvers/approver.schemas';
+import { adminRequestsPath } from './modules/requests/admin-request.routes';
+import {
+  adminRequestDetailSchema, adminRequestQuerySchema, adminRequestSummarySchema,
+  approveRequestSchema, rejectRequestSchema, requestDecisionResultSchema,
+} from './modules/requests/admin-request.schemas';
 import { publicRequestsPath } from './modules/requests/request.routes';
 import { createdDraftSchema, draftTransportSchema, finishDraftSchema, partialDraftSchema, submittedRequestSchema } from './modules/requests/request.schemas';
 import { listQuerySchema, uuidParam } from './shared/http/common-schemas';
@@ -48,14 +53,14 @@ function parameters(schema: z.ZodType | undefined, location: 'path' | 'query') {
 }
 function operation(path: string, method: string, options: {
   tags: string[]; summary: string; permission?: string; public?: boolean;
-  body?: z.ZodType; params?: z.ZodType; query?: z.ZodType;
+  body?: z.ZodType; bodyOptional?: boolean; params?: z.ZodType; query?: z.ZodType;
   status?: number; response?: z.ZodType; example?: object; invalidExample?: object;
   description?: string; responseExample?: object;
   errors?: Record<number, { description: string; examples: Record<string, string> }>;
 }) {
   if (!paths[path]) paths[path] = {};
   const body = options.body ? {
-    required: true,
+    required: !options.bodyOptional,
     content: { 'application/json': {
       schema: js(options.body),
       ...(options.example ? { examples: { valid: { summary: 'Valido', value: options.example },
@@ -136,6 +141,69 @@ const lookupUnavailable = {
   description: 'Falha de acesso, timeout ou resposta inesperada do Datasul. O erro nao inclui a resposta original.',
   examples: { ORDER_LOOKUP_UNAVAILABLE: 'Consulta de pedido temporariamente indisponivel' },
 };
+const lookupNotConfigured = {
+  description: 'Integracao Datasul indisponivel por configuracao',
+  examples: lookupUnavailable.examples,
+};
+const adminRequestTag = ['Solicitacoes administrativas'];
+const adminRequestExample = {
+  id: '123e4567-e89b-42d3-a456-426614174000', protocol: 'ITF-123e4567-e89b-42d3-a456-426614174000',
+  customerCnpj: '11222333000181', customerName: 'Cliente Exemplo', matrixName: 'Matriz Exemplo',
+  kind: 'PARCIAL', totalQuantity: '12.5000', requestedFor: '2027-02-01', status: 'PENDING_APPROVAL',
+  createdAt: '2027-01-04T15:00:00.000Z', contactEmail: 'cliente@example.com',
+};
+const decisionExample = {
+  id: '123e4567-e89b-42d3-a456-426614174001', requestId: adminRequestExample.id,
+  approverId: '123e4567-e89b-42d3-a456-426614174002', correlationId: '123e4567-e89b-42d3-a456-426614174003',
+  decidedAt: '2027-01-04T15:10:00.000Z',
+};
+const adminRequestErrors = {
+  401: { description: 'JWT ausente, invalido ou conta inativa', examples: { UNAUTHORIZED: 'Token ausente, invalido ou expirado' } },
+  403: { description: 'Permissao ou designacao ativa ausente', examples: {
+    FORBIDDEN: 'Permissao necessaria', APPROVER_NOT_CONFIGURED: 'Usuario nao configurado como aprovador ativo',
+  } },
+  404: { description: 'Solicitacao inexistente ou inacessivel', examples: { REQUEST_NOT_FOUND: 'Solicitacao nao encontrada' } },
+  409: { description: 'Estado incompativel ou decisao ja registrada', examples: { REQUEST_DECISION_CONFLICT: 'Solicitacao indisponivel para decisao' } },
+};
+operation(adminRequestsPath, 'get', admin(adminRequestTag, 'Listar solicitacoes', 'requests:read', {
+  description: 'Requer requests:read. Sem filtro de status, PENDING_APPROVAL vem primeiro. q busca trecho do protocolo. from e to filtram a data de criacao inclusiva em UTC. sort ordena por criacao dentro da prioridade. O e-mail exige requests:contact.',
+  query: adminRequestQuerySchema, response: pageSchema(adminRequestSummarySchema),
+  responseExample: { items: [adminRequestExample], total: 1, page: 1, limit: 20 },
+  errors: { 401: adminRequestErrors[401], 403: adminRequestErrors[403], 422: { description: 'Filtros invalidos', examples: validationExample } },
+}));
+operation(`${adminRequestsPath}/{id}`, 'get', admin(adminRequestTag, 'Detalhar solicitacao', 'requests:read', {
+  description: 'Requer requests:read. E-mail exige requests:contact, validacoes exigem validations:read, e historico e decisao exigem requests:history.',
+  params: uuidParam, response: adminRequestDetailSchema,
+  responseExample: { ...adminRequestExample, updatedAt: adminRequestExample.createdAt, orders: [{
+    id: '123e4567-e89b-42d3-a456-426614174004', orderNumber: 6666, customerCnpj: adminRequestExample.customerCnpj,
+    customerName: 'Cliente Exemplo', itemCode: '2100001', itemDescription: 'Produto Exemplo', requestedQuantity: '12.5000',
+  }], transport: null, reservations: [], validations: [], history: [], decision: null },
+  errors: { 401: adminRequestErrors[401], 403: adminRequestErrors[403], 404: adminRequestErrors[404],
+    422: { description: 'Identificador invalido', examples: validationExample } },
+}));
+operation(`${adminRequestsPath}/{id}/approve`, 'post', admin(adminRequestTag, 'Aprovar solicitacao pendente', 'requests:approve', {
+  description: 'Requer requests:approve e designacao ativa. Revalida Datasul, reservas, frete e credito liquido. Desconta somente outros compromissos do Portal ainda nao registrados no ERP e atualiza a reserva original. A resposta inclui a correlacao X-Request-Id.',
+  params: uuidParam, body: approveRequestSchema, bodyOptional: true, response: requestDecisionResultSchema,
+  example: { observation: 'Conferencia logistica concluida' },
+  responseExample: { ...decisionExample, status: 'APPROVED', reason: 'Conferencia logistica concluida' },
+  errors: { ...adminRequestErrors, 502: lookupUnavailable, 503: lookupNotConfigured, 422: {
+    description: 'Dados invalidos, pedido inelegivel, reserva incompativel ou validacao financeira recusada',
+    examples: { ...orderUnavailable.examples, RESERVATION_INCONSISTENT: 'Reserva virtual ausente ou inconsistente',
+      RESERVATION_VOLUME_UNAVAILABLE: 'Saldo atual do pedido incompativel com a reserva', REQUEST_ITEM_CHANGED: 'Produto do pedido diverge do registrado',
+      INVALID_FREIGHT_TYPE: 'Modalidade de frete ausente ou invalida', INVALID_FINANCIAL_PRICE: 'Preco unitario ou frete CIF ausente ou invalido',
+      INVALID_CREDIT_AMOUNT: 'Valor de credito ausente ou invalido', INSUFFICIENT_CREDIT: 'Credito insuficiente para a solicitacao',
+      SHARED_CREDIT_UNVERIFIED: 'Credito compartilhado entre CNPJs sem contrato homologado',
+      FINANCIAL_COMMITMENT_UNKNOWN: 'Compromisso financeiro anterior precisa ser conciliado' },
+  } },
+}));
+operation(`${adminRequestsPath}/{id}/reject`, 'post', admin(adminRequestTag, 'Reprovar solicitacao pendente', 'requests:reject', {
+  description: 'Requer requests:reject, designacao ativa e justificativa. Libera as reservas de pedidos sem operacao fisica iniciada. A resposta inclui a correlacao X-Request-Id.',
+  params: uuidParam, body: rejectRequestSchema, response: requestDecisionResultSchema,
+  example: { reason: 'Dados de transporte divergentes' },
+  responseExample: { ...decisionExample, status: 'REJECTED', reason: 'Dados de transporte divergentes' },
+  errors: { ...adminRequestErrors, 422: { description: 'Justificativa invalida ou carregamento iniciado',
+    examples: { ...validationExample, LOADING_ALREADY_STARTED: 'Carregamento ja iniciado' } } },
+}));
 const draftUnavailable = {
   description: 'Token desconhecido ou expirado', examples: { DRAFT_UNAVAILABLE: 'Rascunho invalido ou expirado' },
 };
@@ -145,11 +213,11 @@ const publicRequestErrors = {
 };
 operation(`${publicRequestsPath}/drafts`, 'post', {
   tags: publicRequestTag, summary: 'Validar pedido e criar rascunho PARCIAL', public: true,
-  description: 'Rota publica sem JWT. Aceita um pedido e volume positivo em toneladas, com ate quatro casas decimais. Confere titularidade, elegibilidade e saldo apos compromissos do Portal. O rascunho expira em 30 minutos e tem impacto zero no saldo. Limite de 10 requisicoes por minuto por IP.',
+  description: 'Rota publica sem JWT. Aceita um pedido e volume positivo em toneladas, com ate quatro casas decimais. Confere titularidade, elegibilidade e saldo fisico. Registra uma verificacao preliminar de credito liquido. O rascunho expira em 30 minutos e nao cria compromissos. Limite de 10 requisicoes por minuto por IP.',
   status: 201, body: partialDraftSchema, response: createdDraftSchema,
   example: { kind: 'PARCIAL', customerEmail: 'cliente@example.com', requestedFor: '2027-02-01', requestedQuantity: '12.5000', orders: [{ cnpj: '11222333000181', orderNumber: 6666 }] },
   responseExample: { ...draftExample, expiresAt: '2027-01-04T15:30:00.000Z', status: 'DRAFT' },
-  errors: { ...publicRequestErrors, 422: orderUnavailable, 502: lookupUnavailable, 503: lookupUnavailable },
+  errors: { ...publicRequestErrors, 422: orderUnavailable, 502: lookupUnavailable, 503: lookupNotConfigured },
 });
 operation(`${publicRequestsPath}/drafts/transport`, 'put', {
   tags: publicRequestTag, summary: 'Informar transporte do rascunho', public: true,
@@ -164,7 +232,7 @@ operation(`${publicRequestsPath}/drafts/transport`, 'put', {
 });
 operation(`${publicRequestsPath}/drafts/finalize`, 'post', {
   tags: publicRequestTag, summary: 'Enviar solicitacao e gerar protocolo', public: true,
-  description: 'Rota publica sem JWT. Exige dados do transporte, reconsulta o Datasul e reserva volume em transacao por pedido. Repetir o envio com o mesmo token ainda valido devolve o protocolo original enquanto pendente. Finalizacao bloqueada em producao enquanto a regra de credito estiver pendente. Limite de 10 requisicoes por minuto por IP.',
+  description: 'Rota publica sem JWT. Exige transporte e revalida elegibilidade, saldo fisico e credito liquido antes de gravar protocolo e compromisso. Repetir o envio com o mesmo token ainda valido devolve o protocolo original enquanto pendente. Limite de 10 requisicoes por minuto por IP.',
   body: finishDraftSchema, response: submittedRequestSchema, example: draftExample,
   responseExample: { protocol: 'ITF-123e4567-e89b-42d3-a456-426614174000', status: 'PENDING_APPROVAL' },
   errors: {
@@ -173,18 +241,16 @@ operation(`${publicRequestsPath}/drafts/finalize`, 'post', {
       TRANSPORT_REQUIRED: 'Preencha os dados de transporte', DRAFT_CLOSED: 'Rascunho ja encerrado',
       SUBMISSION_CONFLICT: 'Nao foi possivel finalizar a solicitacao com os dados informados',
     } },
-    422: orderUnavailable, 502: lookupUnavailable,
-    503: { description: 'Finalizacao bloqueada em producao ou consulta indisponivel', examples: {
-      ...lookupUnavailable.examples, SUBMISSION_DISABLED: 'Envio de solicitacoes indisponivel',
-    } },
+    422: { ...orderUnavailable, description: 'Entrada invalida, pedido indisponivel ou validacao financeira recusada' }, 502: lookupUnavailable,
+    503: lookupNotConfigured,
   },
 });
 
 export const openApiDocument = {
   openapi: '3.1.0',
-  info: { title: 'Portal de Carregamentos Itafos', version: '0.1.0', description: 'Operacoes administrativas em /api/v1/admin com Bearer JWT onde indicado. Fluxo publico PARCIAL em /api/v1/public/requests. Finalizacao disponivel para homologacao fora de producao.' },
+  info: { title: 'Portal de Carregamentos Itafos', version: '0.1.0', description: 'Operacoes administrativas em /api/v1/admin com Bearer JWT onde indicado. Fluxo publico PARCIAL em /api/v1/public/requests.' },
   servers: [{ url: '/', description: 'Servidor atual' }],
-  tags: ['Health', 'Auth', 'Users', 'Roles', 'Permissions', 'Approvers', 'Audit', ...publicRequestTag].map((name) => ({ name })),
+  tags: ['Health', 'Auth', 'Users', 'Roles', 'Permissions', 'Approvers', 'Audit', ...publicRequestTag, ...adminRequestTag].map((name) => ({ name })),
   components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT', description: 'Access token administrativo HS256, iss/aud verificados' } },
     schemas: { Error: js(errorSchema) } },
   paths,

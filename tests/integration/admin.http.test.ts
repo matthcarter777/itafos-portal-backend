@@ -3,7 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { randomUUID } from 'node:crypto';
 import type { DataSource } from 'typeorm';
-import { makeDataSource } from '../../src/database/data-source';
+import { initializeTestDatabase } from '../helpers/test-database';
 import { seedRbac } from '../../src/database/seeds/rbac';
 import { createApp } from '../../src/app';
 import { getConfig } from '../../src/config/env';
@@ -12,8 +12,7 @@ import { UserEntity } from '../../src/modules/users/user.entity';
 import { RoleEntity, UserRoleEntity } from '../../src/modules/roles/role.entity';
 
 const testUrl = process.env.TEST_DATABASE_URL;
-const isolated = Boolean(testUrl && new URL(testUrl).pathname.endsWith('_test'));
-const suite = isolated ? describe : describe.skip;
+const suite = testUrl ? describe : describe.skip;
 const base = '/api/v1/admin';
 const password = 'TestPassword123!';
 
@@ -39,10 +38,7 @@ suite('HTTP API - PostgreSQL isolado (migrations + Supertest)', () => {
     return res.body;
   }
   beforeAll(async () => {
-    if (!isolated || !testUrl) throw new Error('TEST_DATABASE_URL deve apontar para banco exclusivo com sufixo _test');
-    ds = makeDataSource(testUrl);
-    await ds.initialize();
-    await ds.runMigrations();
+    ds = await initializeTestDatabase(testUrl);
     await ds.query('TRUNCATE TABLE users, roles, permissions CASCADE');
     await seedRbac(ds);
     await createSeedUser('admin@itafos.test', 'ADMIN_TI');

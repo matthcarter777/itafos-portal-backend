@@ -10,7 +10,7 @@ export async function lockOrder(manager: EntityManager, cnpj: string, orderNumbe
 }
 
 export async function getAvailableQuantity(
-  manager: EntityManager, cnpj: string, orderNumber: number, datasulQuantity: string,
+  manager: EntityManager, cnpj: string, orderNumber: number, datasulQuantity: string, excludeRequestId?: string,
 ): Promise<bigint> {
   const [{ committed }]: { committed: string }[] = await manager.query(`
     SELECT COALESCE(SUM(reservation.quantity), 0)::text AS committed
@@ -18,6 +18,7 @@ export async function getAvailableQuantity(
     JOIN loading_requests AS request ON request.id = orders.request_id
     JOIN virtual_reservations AS reservation ON reservation.request_order_id = orders.id
     WHERE orders.customer_cnpj = $1 AND orders.order_number = $2
+      AND ($3::uuid IS NULL OR request.id <> $3)
       AND reservation.status IN ('ACTIVE', 'CONSUMED')
       AND (
         request.status IN ('PENDING_APPROVAL', 'APPROVED', 'LOADING')
@@ -34,7 +35,7 @@ export async function getAvailableQuantity(
           )
         )
       )
-  `, [cnpj, orderNumber]);
+  `, [cnpj, orderNumber, excludeRequestId ?? null]);
   const available = toScaledInteger(datasulQuantity) - toScaledInteger(committed);
   return available > 0n ? available : 0n;
 }

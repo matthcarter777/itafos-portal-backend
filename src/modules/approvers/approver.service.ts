@@ -12,8 +12,9 @@ export class ApproverService {
     await this.ds.transaction(async (manager) => {
       const user = await manager.getRepository(UserEntity).findOneBy({ id: userId });
       if (!user || !user.isActive || user.deletedAt) throw new AppError(422, 'INVALID_APPROVER', 'Usuario inexistente ou inativo');
-      if (isActive && !(await getUserPermissionCodes(manager, userId)).includes('requests:approve')) {
-        throw new AppError(422, 'MISSING_APPROVER_PERMISSION', 'Usuario nao tem permissao requests:approve');
+      const permissions = isActive ? await getUserPermissionCodes(manager, userId) : [];
+      if (isActive && !permissions.includes('requests:approve') && !permissions.includes('requests:reject')) {
+        throw new AppError(422, 'MISSING_APPROVER_PERMISSION', 'Usuario nao tem permissao para decidir solicitacoes');
       }
       const repo = manager.getRepository(ApproverEntity);
       const existing = await repo.findOneBy({ userId });

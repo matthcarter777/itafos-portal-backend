@@ -17,6 +17,7 @@ import { permissionRoutes } from './modules/permissions/permission.routes';
 import { approverRoutes } from './modules/approvers/approver.routes';
 import { auditRoutes } from './modules/audit/audit.routes';
 import { publicRequestRoutes, publicRequestsPath } from './modules/requests/request.routes';
+import { adminRequestRoutes, adminRequestsPath } from './modules/requests/admin-request.routes';
 
 export function createApp(ds: DataSource): Express {
   const cfg = getConfig();
@@ -58,6 +59,7 @@ export function createApp(ds: DataSource): Express {
   app.use('/api/v1/admin/permissions', authenticate(ds), permissionRoutes(ds));
   app.use('/api/v1/admin/approvers', authenticate(ds), approverRoutes(ds));
   app.use('/api/v1/admin/audit', authenticate(ds), auditRoutes(ds));
+  app.use(adminRequestsPath, authenticate(ds), adminRequestRoutes(ds));
   app.use(notFound);
   app.use(errorHandler);
   return app;

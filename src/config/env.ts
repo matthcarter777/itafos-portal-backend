@@ -23,7 +23,6 @@ const environmentSchema = z
     DATASUL_USERNAME: z.string().regex(/^[^:\p{Cc}]*$/u, 'Usuario Datasul invalido').default(''),
     DATASUL_PASSWORD: z.string().regex(/^[^\p{Cc}]*$/u, 'Senha Datasul invalida').default(''),
     DATASUL_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60000).default(8000),
-    TEST_DATABASE_URL: z.string().optional(),
   })
   .superRefine((value, ctx) => {
     if (value.NODE_ENV === 'production') {

@@ -16,6 +16,7 @@ import { ReconciliationEntity } from '../modules/reconciliation/reconciliation.e
 import { NotificationEntity } from '../modules/notifications/notification.entity';
 import { InitialSchema1764800000000 } from './migrations/1764800000000-initial-schema';
 import { PublicPartialRequests1764800000001 } from './migrations/1764800000001-public-partial-requests';
+import { FinancialCommitments1764800000002 } from './migrations/1764800000002-financial-commitments';
 export const allEntities = [
   UserEntity, RoleEntity, UserRoleEntity, RolePermissionEntity, PermissionEntity,
   ApproverEntity, AuthSessionEntity, AuditLogEntity,
@@ -26,7 +27,7 @@ export const allEntities = [
 export function makeDataSource(url = getConfig().DATABASE_URL): DataSource {
   return new DataSource({
     type: 'postgres', url, entities: allEntities,
-    migrations: [InitialSchema1764800000000, PublicPartialRequests1764800000001],
+    migrations: [InitialSchema1764800000000, PublicPartialRequests1764800000001, FinancialCommitments1764800000002],
     synchronize: false,
     logging: false,
     migrationsTransactionMode: 'all',

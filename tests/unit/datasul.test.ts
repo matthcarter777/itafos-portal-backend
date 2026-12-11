@@ -49,7 +49,7 @@ describe('Cliente Datasul isolado', () => {
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
   });
-  it('consulta um pedido e nao considera valor-limite-credito como livre', async () => {
+  it('consulta um pedido e reconhece o credito liquido informado pelo Datasul', async () => {
     const fetchImpl = vi.fn<typeof fetch>(async (url, options) => {
       expect(String(url)).toContain('nr-pedido=6666');
       expect(String(url)).toContain('cnpj_cli=11222333000181');
@@ -61,7 +61,7 @@ describe('Cliente Datasul isolado', () => {
     const response = await client.getOrder('11.222.333/0001-81', 6666);
     expect(response.matrixName).toBe('ALUNORTE');
     expect(response.unitPrice).toBe('325.5');
-    expect(response.creditValueIsNetAvailable).toBe(false);
+    expect(response.creditValueIsNetAvailable).toBe(true);
     expect(response.reportedCreditValue).toBe('10000.00');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });

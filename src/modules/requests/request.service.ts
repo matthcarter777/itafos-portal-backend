@@ -1,15 +1,15 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { DataSource, EntityManager } from 'typeorm';
 import type { z } from 'zod';
-import { getConfig } from '../../config/env';
 import { AppError } from '../../shared/errors/app-error';
-import { fromScaledInteger, toScaledInteger } from '../../shared/utils/decimal';
+import { toScaledInteger } from '../../shared/utils/decimal';
 import type { DatasulClient } from '../datasul/datasul.client';
 import type { NormalizedDatasulOrder } from '../datasul/datasul.schemas';
 import { getAvailableQuantity, lockOrder } from '../reservations/order-availability';
 import { VirtualReservationEntity } from '../reservations/reservation.entity';
 import { RequestValidationEntity } from '../validations/validation.entity';
 import { getEligibleOrder, orderUnavailable } from './order-eligibility';
+import { FinancialValidationError, lockFinancialCommitments, validateFinancialCredit } from './request-financial.service';
 import {
   LoadingRequestEntity, RequestEventEntity, RequestOrderEntity, RequestTransportEntity,
   type RequestOrder, type RequestTransport,
@@ -51,6 +51,13 @@ async function checkAvailability(
   if (toScaledInteger(quantity) > available) throw orderUnavailable();
 }
 
+async function recordFinancialValidation(
+  manager: EntityManager, requestId: string, validationCode: string, result: 'PASS' | 'FAIL',
+  evidence: Record<string, unknown>,
+) {
+  await manager.save(RequestValidationEntity, { id: randomUUID(), requestId, validationCode, result, evidence });
+}
+
 async function rejectDuplicate(
   manager: EntityManager, order: RequestOrder, requestedFor: string, transport: RequestTransport,
 ) {
@@ -76,6 +83,7 @@ export class LoadingRequestService {
     const order = await getEligibleOrder(this.datasul, cnpj, orderNumber);
     await checkAvailability(this.ds.manager, cnpj, order, input.requestedQuantity);
     const id = randomUUID();
+    const orderId = randomUUID();
     const draftToken = randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + draftTtlMs);
     await this.ds.transaction(async (manager) => {
@@ -85,10 +93,17 @@ export class LoadingRequestService {
         draftTokenHash: hashDraftToken(draftToken), draftExpiresAt: expiresAt,
       });
       await manager.insert(RequestOrderEntity, {
-        id: randomUUID(), requestId: id, orderNumber, customerCnpj: cnpj, itemCode: order.itemCode,
+        id: orderId, requestId: id, orderNumber, customerCnpj: cnpj, itemCode: order.itemCode,
         availableSnapshot: order.availableQuantity, requestedQuantity: input.requestedQuantity, unitPriceSnapshot: order.unitPrice,
       });
       await recordValidation(manager, id, 'DRAFT', order);
+      try {
+        const credit = await validateFinancialCredit(manager, id, [{ orderId, customerCnpj: cnpj, quantity: input.requestedQuantity, order }]);
+        await recordFinancialValidation(manager, id, 'DRAFT_FINANCIAL', 'PASS', credit.evidence);
+      } catch (error) {
+        if (!(error instanceof FinancialValidationError)) throw error;
+        await recordFinancialValidation(manager, id, 'DRAFT_FINANCIAL', 'FAIL', { ...error.evidence, failedCheck: error.code });
+      }
     });
     return { draftToken, expiresAt: expiresAt.toISOString(), status: 'DRAFT' as const };
   }
@@ -104,10 +119,7 @@ export class LoadingRequestService {
   }
 
   async finalize(draftToken: string) {
-    if (getConfig().NODE_ENV === 'production') {
-      throw new AppError(503, 'SUBMISSION_DISABLED', 'Envio de solicitacoes indisponivel');
-    }
-    return this.ds.transaction('READ COMMITTED', async (manager) => {
+    const outcome = await this.ds.transaction('READ COMMITTED', async (manager) => {
       const draft = await lockDraft(manager, draftToken);
       if (draft.status === 'PENDING_APPROVAL' && draft.publicProtocol) return submitted(draft.publicProtocol);
       if (draft.status !== 'DRAFT') throw new AppError(409, 'DRAFT_CLOSED', 'Rascunho ja encerrado');
@@ -120,6 +132,7 @@ export class LoadingRequestService {
       if (!transport?.transporterCnpj || !transport.driverName || !transport.vehiclePlate) {
         throw new AppError(409, 'TRANSPORT_REQUIRED', 'Preencha os dados de transporte');
       }
+      await lockFinancialCommitments(manager);
       await lockOrder(manager, requestedOrder.customerCnpj, requestedOrder.orderNumber);
       await rejectDuplicate(manager, requestedOrder, draft.requestedFor, transport);
       const order = await getEligibleOrder(this.datasul, requestedOrder.customerCnpj, requestedOrder.orderNumber);
@@ -127,28 +140,36 @@ export class LoadingRequestService {
       if (draft.draftExpiresAt.getTime() <= Date.now()) {
         throw new AppError(404, 'DRAFT_UNAVAILABLE', 'Rascunho invalido ou expirado');
       }
-      const estimatedAmount = fromScaledInteger(
-        toScaledInteger(requestedOrder.requestedQuantity) * toScaledInteger(order.unitPrice, 6), 10,
-      );
+      let credit: Awaited<ReturnType<typeof validateFinancialCredit>>;
+      try {
+        credit = await validateFinancialCredit(manager, draft.id, [{
+          orderId: requestedOrder.id, customerCnpj: requestedOrder.customerCnpj, quantity: requestedOrder.requestedQuantity, order,
+        }]);
+      } catch (error) {
+        if (!(error instanceof FinancialValidationError)) throw error;
+        await recordFinancialValidation(manager, draft.id, 'CREDIT_REVIEW', 'FAIL', { ...error.evidence, failedCheck: error.code });
+        return orderUnavailable();
+      }
       const protocol = `ITF-${randomUUID()}`;
       await manager.update(LoadingRequestEntity, draft.id, {
-        status: 'PENDING_APPROVAL', publicProtocol: protocol, matrixName: order.matrixName, estimatedAmount,
+        status: 'PENDING_APPROVAL', publicProtocol: protocol, matrixName: order.matrixName, estimatedAmount: credit.total,
       });
       await manager.update(RequestOrderEntity, requestedOrder.id, {
         itemCode: order.itemCode, availableSnapshot: order.availableQuantity, unitPriceSnapshot: order.unitPrice,
       });
       await manager.insert(VirtualReservationEntity, {
         id: randomUUID(), requestOrderId: requestedOrder.id, quantity: requestedOrder.requestedQuantity, status: 'ACTIVE',
+        financialAmount: credit.allocations[0].amount,
       });
       await recordValidation(manager, draft.id, 'SUBMISSION', order);
-      await manager.insert(RequestValidationEntity, {
-        id: randomUUID(), requestId: draft.id, validationCode: 'CREDIT_REVIEW', result: 'PENDING',
-      });
+      await recordFinancialValidation(manager, draft.id, 'CREDIT_REVIEW', 'PASS', credit.evidence);
       await manager.insert(RequestEventEntity, {
         id: randomUUID(), requestId: draft.id, eventType: 'REQUEST_SUBMITTED',
         previousStatus: 'DRAFT', nextStatus: 'PENDING_APPROVAL',
       });
       return submitted(protocol);
     });
+    if (outcome instanceof AppError) throw outcome;
+    return outcome;
   }
 }

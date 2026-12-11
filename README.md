@@ -2,7 +2,7 @@
 
 Fundacao modular do backend, sem frontend. Stack: Node.js 26 LTS, TypeScript `strict`, Express 5, TypeORM 0.3, PostgreSQL, JWT HS256, Argon2id, Zod 4, OpenAPI 3.1 / Swagger UI, Vitest / Supertest, Docker Compose.
 
-**Escopo implementado** — autenticacao administrativa, refresh rotativo e revogavel, usuarios (exclusao logica), perfis, permissoes, aprovadores, auditoria, migrations e seed RBAC. A API-016 integra consulta ao Datasul, validacao de pedidos, fluxo publico PARCIAL e reserva virtual em PostgreSQL para homologacao.
+**Escopo implementado** — autenticacao administrativa, refresh rotativo e revogavel, usuarios (exclusao logica), perfis, permissoes, aprovadores, auditoria, migrations e seed RBAC. O fluxo PARCIAL integra consulta ao Datasul, validacao de pedidos e reservas virtuais em PostgreSQL.
 
 **Nao implementado propositalmente:** solicitacao publica, aprovacao/reprovacao efetiva de carregamentos, regras de credito, final de saldo, reserva concorrente, agendamento, faturamento, conciliacao operacional, envio de e-mail. Nao ha rota que autorize indevidamente um carregamento.
 
@@ -81,10 +81,13 @@ docker compose up -d api
 | GET | `/api/v1/admin/approvers` | `approvers:read` |
 | PUT | `/api/v1/admin/approvers/:id` | `approvers:write`; id do usuario |
 | GET | `/api/v1/admin/audit` | `audit:read` |
+| GET | `/api/v1/admin/requests`, `/api/v1/admin/requests/:id` | `requests:read` |
+| POST | `/api/v1/admin/requests/:id/approve` | `requests:approve` e designacao ativa |
+| POST | `/api/v1/admin/requests/:id/reject` | `requests:reject` e designacao ativa |
 
 `DELETE /users/:id` **nao apaga fisicamente**; desativa e marca `deleted_at`, revogando sessoes. Atualizar perfil, redefinir senha ou desativar usuario revoga sessoes. Nao e permitido remover o ultimo administrador ativo. Os perfis padrao sao imutaveis por API; o administrador pode criar perfis adicionais e definir permissoes nos novos perfis. Para ajustar os perfis padrao, alterar a seed de forma versionada.
 
-As permissoes sao sempre verificadas no banco em cada requisicao. Ter o perfil de aprovador **nao e suficiente**: o usuario tambem precisa de permissao `requests:approve` e configuracao ativa em `approvers`. Esse middleware ja existe, mas nenhuma rota de aprovacao e exposta.
+As decisoes exigem conta ativa, permissao para a operacao e designacao ativa em `approvers`. As regras, os filtros e as permissoes de leitura estao no [guia API-019](API-019-APROVACAO-LOGISTICA.md).
 
 ### Fluxo de autenticacao
 
@@ -121,7 +124,7 @@ npm run datasul:check -- CNPJ_TITULAR NUMERO_PEDIDO CNPJ_NAO_TITULAR
 
 O comando usa o cliente real e faz somente consultas GET ao ERP. Ele exibe o resultado da validacao e o status HTTP de falhas inesperadas. Quando o segundo CNPJ e informado, espera que o Datasul devolva 404 ou uma lista vazia para aquela combinacao. O teste negativo confirma apenas o par consultado.
 
-O valor estimado multiplica o volume pelo `preco-unitario` retornado. A composicao do frete ainda precisa ser confirmada. Os campos `valor-frete` e `valor-total-frete` ficam no snapshot quando retornados pelo Datasul. O `valor-limite-credito` fica no snapshot para auditoria e a validacao de credito permanece pendente.
+O valor estimado multiplica o volume pelo `preco-unitario` mais o frete unitario em pedidos CIF. Em FOB usa apenas o `preco-unitario`. A composicao e o tratamento do credito estao no [guia API-019.2](API-019.2-VALIDACAO-FINANCEIRA.md).
 
 ## 4. Banco e historico
 
@@ -146,7 +149,7 @@ npm run test:coverage
 npm run docs:check
 ```
 
-Arquivos `tests/unit/*.test.ts` nao exigem banco. Testes `tests/integration/*.test.ts` requerem PostgreSQL exclusivo com nome terminado em `_test`. O suite HTTP **e pulado** se `TEST_DATABASE_URL` estiver ausente. Nao configure banco de producao como TEST_DATABASE_URL; os testes truncam tabelas.
+Arquivos `tests/unit/*.test.ts` nao exigem banco. Testes `tests/integration/*.test.ts` usam apenas `TEST_DATABASE_URL`, em PostgreSQL dedicado com nome terminado em `_test` e diferente de `DATABASE_URL`. A suite valida o nome conectado antes de migrations e truncamentos. Sem `TEST_DATABASE_URL`, os testes de integracao sao pulados.
 
 ```bash
 docker compose --profile test up -d db-test
@@ -184,7 +187,7 @@ O banco guarda o hash SHA-256 do token. Um reenvio com token valido para uma sol
 
 A disponibilidade e o saldo atualizado no Datasul menos a soma das reservas comprometidas, com minimo zero. A finalizacao serializa por CNPJ e numero do pedido no PostgreSQL. Contam reservas `ACTIVE` e `CONSUMED` de pedidos pendentes, aprovados ou em carregamento. Finalizados e cancelados com registro de execucao contam ate reconciliacao `MATCHED`. Escritas de etapas futuras que alterem o comprometimento devem usar o mesmo lock de pedido.
 
-O valor estimado usa volume vezes valor unitario, com aritmetica decimal e persistencia em `NUMERIC`. As validacoes guardam o retorno Datasul de cada etapa, incluindo o limite de credito informado e a data de validade. O estado financeiro fica `PENDING` e o ambiente `production` bloqueia a finalizacao.
+O calculo financeiro usa aritmetica decimal e persistencia em `NUMERIC`. O Datasul informa `valor-limite-credito` como credito liquido. A finalizacao e a aprovacao exigem que o saldo cubra a solicitacao apos descontar os compromissos do Portal ainda nao contabilizados no ERP. A aplicacao opera no banco indicado em `DATABASE_URL`, com as mesmas regras de negocio em todos os ambientes.
 
 ### Etapas futuras
 
@@ -213,7 +216,7 @@ src/
     users/            # CRUD logico, roles, revogacao
     roles/            # perfis customizados
     permissions/      # efetivas via RBAC
-    approvers/        # aprovadores e decisoes futuras
+    approvers/        # designacao de aprovadores e registro de decisoes
     datasul/          # cliente REST e contrato
     requests/         # entities de solicitacoes e pedidos
     reservations/     # reserva virtual
@@ -230,7 +233,7 @@ docs/                # decisoes de arquitetura
 
 ## 9. Limitacoes desta revisao
 
-A liberacao em producao depende da homologacao da consulta real ao Datasul, da titularidade dos pedidos e da regra sobre credito disponivel e sua data de validade. Aprovacao gerencial, agenda, operacao de carregamento, conciliacao automatica e envio de notificacoes ficam para etapas futuras.
+Operacoes com credito compartilhado entre CNPJs ainda dependem de um identificador confiavel no ERP. Agenda, operacao de carregamento, conciliacao automatica e envio de notificacoes ficam para etapas futuras.
 
 ## 10. Pipeline CI
 

@@ -11,6 +11,7 @@ export const PERMISSIONS = {
   'approvers:write': 'Configurar aprovadores',
   'audit:read': 'Consultar auditoria administrativa',
   'requests:read': 'Consultar solicitacoes',
+  'requests:contact': 'Consultar e-mail de contato de solicitacoes',
   'requests:approve': 'Aprovar solicitacoes',
   'requests:reject': 'Reprovar solicitacoes',
   'validations:read': 'Consultar validacoes',
@@ -28,7 +29,7 @@ export const DEFAULT_ROLES: Record<string, { description: string; permissions: P
   },
   APROVADOR_LOGISTICA: {
     description: 'Aprovacao operacional de solicitacoes',
-    permissions: ['requests:read', 'requests:approve', 'requests:reject', 'validations:read', 'requests:history'],
+    permissions: ['requests:read', 'requests:contact', 'requests:approve', 'requests:reject', 'validations:read', 'requests:history'],
   },
   OPERADOR_LOGISTICA: {
     description: 'Agendamento e operacao logistica sem aprovacao',

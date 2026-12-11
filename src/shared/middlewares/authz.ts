@@ -1,5 +1,5 @@
 import type { RequestHandler } from 'express';
-import type { DataSource } from 'typeorm';
+import type { DataSource, EntityManager } from 'typeorm';
 import { AppError } from '../errors/app-error';
 import { resolveActor, type Actor } from '../../modules/auth/auth.service';
 import { ApproverEntity } from '../../modules/approvers/approver.entity';
@@ -28,15 +28,9 @@ export function requirePermission(permission: string): RequestHandler {
     } catch (error) { next(error); }
   };
 }
-// Contrato pronto para rotas futuras; decisao efetiva ainda depende das regras operacionais.
-export function requireActiveApprover(ds: DataSource): RequestHandler {
-  return async (_req, res, next) => {
-    try {
-      const actor = getActor(res.locals);
-      if (!actor.permissions.includes('requests:approve')) throw new AppError(403, 'FORBIDDEN', 'Permissao de aprovacao necessaria');
-      const configured = await ds.getRepository(ApproverEntity).findOne({ where: { userId: actor.id, isActive: true } });
-      if (!configured) throw new AppError(403, 'APPROVER_NOT_CONFIGURED', 'Usuario nao configurado como aprovador ativo');
-      next();
-    } catch (error) { next(error); }
-  };
+export async function requireActiveApprover(manager: EntityManager, userId: string): Promise<void> {
+  const configured = await manager.findOne(ApproverEntity, {
+    where: { userId, isActive: true }, lock: { mode: 'pessimistic_read' },
+  });
+  if (!configured) throw new AppError(403, 'APPROVER_NOT_CONFIGURED', 'Usuario nao configurado como aprovador ativo');
 }
